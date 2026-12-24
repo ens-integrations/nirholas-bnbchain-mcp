@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { keccak256, toBytes, type Address } from "viem"
-import { namehash, normalize } from "viem/ens"
+import { isAddressEqual, toHex, zeroAddress, type Address } from "viem"
+import { labelhash, namehash, normalize, packetToBytes } from "viem/ens"
 import { z } from "zod"
 
 import { getPublicClient } from "@/evm/services/clients.js"
@@ -38,22 +38,67 @@ const ENS_CONTRACTS: Record<number, { registry: Address }> = {
   11155111: { registry: "0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e" } // Sepolia
 }
 
-// BaseRegistrarImplementation, the owner of every .eth second-level name
-const ETH_REGISTRAR: Address = "0x57f1887a8BF19b14fC0dF6Fd9B2acc9Af147eA85"
-const ETH_REGISTRAR_ABI = [
-  {
-    name: "available",
-    type: "function",
-    stateMutability: "view",
-    inputs: [{ name: "id", type: "uint256" }],
-    outputs: [{ name: "", type: "bool" }]
-  },
+// ENSv1 BaseRegistrarImplementation, which still holds the expiry of .eth names not migrated to ENSv2
+const ETH_REGISTRAR_V1: Address = "0x57f1887a8BF19b14fC0dF6Fd9B2acc9Af147eA85"
+const ETH_REGISTRAR_V1_ABI = [
   {
     name: "nameExpires",
     type: "function",
     stateMutability: "view",
     inputs: [{ name: "id", type: "uint256" }],
     outputs: [{ name: "", type: "uint256" }]
+  }
+] as const
+
+// ENSv2 contracts on Ethereum mainnet, see https://docs.ens.domains/learn/deployments
+// ETHRegistrar: all new .eth registrations go through it
+const ETH_REGISTRAR: Address = "0xD6D8369e55c94Ae8AFA714E6cF7AB5bE54D5CC81"
+const ETH_REGISTRAR_ABI = [
+  {
+    name: "isAvailable",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "label", type: "string" }],
+    outputs: [{ name: "", type: "bool" }]
+  }
+] as const
+
+// ETHRegistry: state of every .eth second-level name
+const ETH_REGISTRY: Address = "0xf60aba43E1f7F3DAB1186Ff03B561401C9Df85E2"
+const ETH_REGISTRY_ABI = [
+  {
+    name: "getState",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "anyId", type: "uint256" }],
+    outputs: [
+      {
+        name: "state",
+        type: "tuple",
+        components: [
+          { name: "status", type: "uint8" },
+          { name: "expiry", type: "uint64" },
+          { name: "latestOwner", type: "address" },
+          { name: "tokenId", type: "uint256" },
+          { name: "resource", type: "uint256" }
+        ]
+      }
+    ]
+  }
+] as const
+
+// ENSV1Resolver: what ENSv2 resolves names with that have not been migrated from ENSv1 yet
+const ENS_V1_RESOLVER: Address = "0x394D8EB4a4fDF599384DeAb25F31d111d755c398"
+
+// UniversalHelper: finds the owner of a name in the ENSv2 registry hierarchy
+const UNIVERSAL_HELPER: Address = "0x46AE127D14683Ac74eF151e46ae2117A1A25C676"
+const UNIVERSAL_HELPER_ABI = [
+  {
+    name: "findExactOwner",
+    type: "function",
+    stateMutability: "view",
+    inputs: [{ name: "name", type: "bytes" }],
+    outputs: [{ name: "", type: "address" }]
   }
 ] as const
 
@@ -223,11 +268,15 @@ export function registerDomainsTools(server: McpServer) {
         }
 
         const publicClient = getPublicClient("ethereum")
-        const tokenId = BigInt(keccak256(toBytes(label)))
-        const [available, expires] = await Promise.all([
-          publicClient.readContract({ address: ETH_REGISTRAR, abi: ETH_REGISTRAR_ABI, functionName: "available", args: [tokenId] }),
-          publicClient.readContract({ address: ETH_REGISTRAR, abi: ETH_REGISTRAR_ABI, functionName: "nameExpires", args: [tokenId] })
+        const tokenId = BigInt(labelhash(label))
+        const [available, state, expiresV1] = await Promise.all([
+          publicClient.readContract({ address: ETH_REGISTRAR, abi: ETH_REGISTRAR_ABI, functionName: "isAvailable", args: [label] }),
+          publicClient.readContract({ address: ETH_REGISTRY, abi: ETH_REGISTRY_ABI, functionName: "getState", args: [tokenId] }),
+          publicClient.readContract({ address: ETH_REGISTRAR_V1, abi: ETH_REGISTRAR_V1_ABI, functionName: "nameExpires", args: [tokenId] })
         ])
+        // A taken name without an ENSv2 owner is reserved there with a padded expiry; ENSv1 has the real one.
+        // Not used for available names: ENSv1 sets a placeholder close to the uint64 maximum on expired ones.
+        const expires = available ? 0n : state.latestOwner !== zeroAddress ? state.expiry : expiresV1
 
         return mcpToolRes.success({
           name: normalizedName,
@@ -259,21 +308,38 @@ export function registerDomainsTools(server: McpServer) {
           return mcpToolRes.error(new Error("ENS not available on this network"), "getting ENS details")
         }
 
+        // A name without an ENSv2 owner is still held by ENSv1 if it is outside .eth, or if ENSv2 passes it
+        // on to ENSv1. That can also be a subname of a migrated name, as emancipated subnames migrate separately.
+        const [ownerV2, resolverV2] = await Promise.all([
+          publicClient.readContract({
+            address: UNIVERSAL_HELPER,
+            abi: UNIVERSAL_HELPER_ABI,
+            functionName: "findExactOwner",
+            args: [toHex(packetToBytes(normalizedName))]
+          }),
+          publicClient.getEnsResolver({ name: normalizedName })
+        ])
+        const isV1 = ownerV2 === zeroAddress && (!normalizedName.endsWith(".eth") || isAddressEqual(resolverV2, ENS_V1_RESOLVER))
+
         // Get basic info
         const [address, resolver, owner] = await Promise.all([
           publicClient.getEnsAddress({ name: normalizedName }).catch(() => null),
-          publicClient.readContract({
-            address: ensContracts.registry,
-            abi: ENS_REGISTRY_ABI,
-            functionName: "resolver",
-            args: [node]
-          }).catch(() => null),
-          publicClient.readContract({
-            address: ensContracts.registry,
-            abi: ENS_REGISTRY_ABI,
-            functionName: "owner",
-            args: [node]
-          }).catch(() => null)
+          isV1
+            ? publicClient.readContract({
+                address: ensContracts.registry,
+                abi: ENS_REGISTRY_ABI,
+                functionName: "resolver",
+                args: [node]
+              }).catch(() => null)
+            : resolverV2,
+          isV1
+            ? publicClient.readContract({
+                address: ensContracts.registry,
+                abi: ENS_REGISTRY_ABI,
+                functionName: "owner",
+                args: [node]
+              }).catch(() => null)
+            : ownerV2
         ])
 
         // Get avatar
