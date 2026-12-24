@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
-import { keccak256, toBytes, toHex, zeroAddress, type Address } from "viem"
-import { namehash, normalize, packetToBytes } from "viem/ens"
+import { isAddressEqual, toHex, zeroAddress, type Address } from "viem"
+import { labelhash, namehash, normalize, packetToBytes } from "viem/ens"
 import { z } from "zod"
 
 import { getPublicClient } from "@/evm/services/clients.js"
@@ -86,8 +86,9 @@ const ETH_REGISTRY_ABI = [
     ]
   }
 ] as const
-// ETHRegistry status of an ENSv1 name that has not been migrated yet
-const STATUS_RESERVED = 1
+
+// ENSV1Resolver: what ENSv2 resolves names with that have not been migrated from ENSv1 yet
+const ENS_V1_RESOLVER: Address = "0x394D8EB4a4fDF599384DeAb25F31d111d755c398"
 
 // UniversalHelper: finds the owner of a name in the ENSv2 registry hierarchy
 const UNIVERSAL_HELPER: Address = "0x46AE127D14683Ac74eF151e46ae2117A1A25C676"
@@ -100,8 +101,6 @@ const UNIVERSAL_HELPER_ABI = [
     outputs: [{ name: "", type: "address" }]
   }
 ] as const
-
-const labelId = (label: string) => BigInt(keccak256(toBytes(label)))
 
 export function registerDomainsTools(server: McpServer) {
   // Resolve ENS name to address
@@ -269,13 +268,15 @@ export function registerDomainsTools(server: McpServer) {
         }
 
         const publicClient = getPublicClient("ethereum")
+        const tokenId = BigInt(labelhash(label))
         const [available, state, expiresV1] = await Promise.all([
           publicClient.readContract({ address: ETH_REGISTRAR, abi: ETH_REGISTRAR_ABI, functionName: "isAvailable", args: [label] }),
-          publicClient.readContract({ address: ETH_REGISTRY, abi: ETH_REGISTRY_ABI, functionName: "getState", args: [labelId(label)] }),
-          publicClient.readContract({ address: ETH_REGISTRAR_V1, abi: ETH_REGISTRAR_V1_ABI, functionName: "nameExpires", args: [labelId(label)] })
+          publicClient.readContract({ address: ETH_REGISTRY, abi: ETH_REGISTRY_ABI, functionName: "getState", args: [tokenId] }),
+          publicClient.readContract({ address: ETH_REGISTRAR_V1, abi: ETH_REGISTRAR_V1_ABI, functionName: "nameExpires", args: [tokenId] })
         ])
-        // A name without an ENSv2 owner is at most reserved there, with a padded expiry; ENSv1 has the real one
-        const expires = state.latestOwner !== zeroAddress ? state.expiry : expiresV1
+        // A taken name without an ENSv2 owner is reserved there with a padded expiry; ENSv1 has the real one.
+        // Not used for available names: ENSv1 sets a placeholder close to the uint64 maximum on expired ones.
+        const expires = available ? 0n : state.latestOwner !== zeroAddress ? state.expiry : expiresV1
 
         return mcpToolRes.success({
           name: normalizedName,
@@ -307,25 +308,18 @@ export function registerDomainsTools(server: McpServer) {
           return mcpToolRes.error(new Error("ENS not available on this network"), "getting ENS details")
         }
 
-        // A .eth name, or a subname of one, is still held by ENSv1 while its second-level name is only
-        // reserved in ENSv2. Other names are in ENSv1 unless they have an ENSv2 owner.
-        const labels = normalizedName.split(".")
-        const isDotEth = labels.length > 1 && labels.at(-1) === "eth"
-        const [ownerV2, reserved] = await Promise.all([
+        // A name without an ENSv2 owner is still held by ENSv1 if it is outside .eth, or if ENSv2 passes it
+        // on to ENSv1. That can also be a subname of a migrated name, as locked subnames migrate separately.
+        const [ownerV2, resolverV2] = await Promise.all([
           publicClient.readContract({
             address: UNIVERSAL_HELPER,
             abi: UNIVERSAL_HELPER_ABI,
             functionName: "findExactOwner",
             args: [toHex(packetToBytes(normalizedName))]
           }),
-          isDotEth && publicClient.readContract({
-            address: ETH_REGISTRY,
-            abi: ETH_REGISTRY_ABI,
-            functionName: "getState",
-            args: [labelId(labels.at(-2)!)]
-          }).then(state => state.status === STATUS_RESERVED)
+          publicClient.getEnsResolver({ name: normalizedName })
         ])
-        const isV1 = ownerV2 === zeroAddress && (!isDotEth || reserved)
+        const isV1 = ownerV2 === zeroAddress && (!normalizedName.endsWith(".eth") || isAddressEqual(resolverV2, ENS_V1_RESOLVER))
 
         // Get basic info
         const [address, resolver, owner] = await Promise.all([
@@ -337,7 +331,7 @@ export function registerDomainsTools(server: McpServer) {
                 functionName: "resolver",
                 args: [node]
               }).catch(() => null)
-            : publicClient.getEnsResolver({ name: normalizedName }).catch(() => null),
+            : resolverV2,
           isV1
             ? publicClient.readContract({
                 address: ensContracts.registry,

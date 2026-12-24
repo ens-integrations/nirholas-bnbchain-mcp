@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- Domains: `check_ens_availability` and `get_ens_name_details` support ENSv2. Both read ENSv1 contracts only, so a name registered in ENSv2 was reported as available and a migrated name was shown with a stale owner and no resolver. Availability now comes from the ENSv2 ETH Registrar, and the expiry, owner and resolver come from ENSv2 for names held there and from ENSv1 for names that have not migrated.
+- Domains: `check_ens_availability` and `get_ens_name_details` support ENSv2. Both read ENSv1 contracts only, so a name registered in ENSv2 was reported as available, a check of a name cleared after it expired in ENSv1 failed, and a migrated name was shown with a stale owner and no resolver. Availability now comes from the ENSv2 ETH Registrar, and the expiry, owner and resolver come from ENSv2 for names held there and from ENSv1 for names that have not migrated.
 
 ### Changed
 

@@ -1,6 +1,6 @@
-import { keccak256, namehash, parseAbi, toBytes, toHex, zeroAddress, type PublicClient } from "viem"
+import { namehash, parseAbi, toHex, zeroAddress, type PublicClient } from "viem"
 import { mainnet } from "viem/chains"
-import { packetToBytes } from "viem/ens"
+import { labelhash, packetToBytes } from "viem/ens"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 
 import { registerDomainsTools } from "../src/evm/modules/domains/tools.js"
@@ -14,9 +14,11 @@ const REGISTRAR_V1 = "0x57f1887a8BF19b14fC0dF6Fd9B2acc9Af147eA85"
 const REGISTRAR = "0xD6D8369e55c94Ae8AFA714E6cF7AB5bE54D5CC81"
 const REGISTRY = "0xf60aba43E1f7F3DAB1186Ff03B561401C9Df85E2"
 const UNIVERSAL_HELPER = "0x46AE127D14683Ac74eF151e46ae2117A1A25C676"
-const id = (label: string) => BigInt(keccak256(toBytes(label)))
+const ENS_V1_RESOLVER = "0x394D8EB4a4fDF599384DeAb25F31d111d755c398"
+const id = (label: string) => BigInt(labelhash(label))
 const EXPIRY = 2_000_000_000n
 const EXPIRY_V2 = 2_100_000_000n
+const EXPIRY_CLEARED = 18_446_744_073_701_775_615n
 const iso = (seconds: bigint) => new Date(Number(seconds) * 1000).toISOString()
 
 const OWNER = "0x1111111111111111111111111111111111111111"
@@ -24,10 +26,17 @@ const RESOLVER = "0x3333333333333333333333333333333333333333"
 const OWNER_V1 = "0x4444444444444444444444444444444444444444"
 const RESOLVER_V1 = "0x5555555555555555555555555555555555555555"
 
-/** ENS on mainnet: names still in ENSv1 are reserved in ENSv2, with a later expiry and no owner. */
-function ens({ v1 = [], v2 = [], owners = {} }: { v1?: string[]; v2?: string[]; owners?: Record<string, string> }) {
+type Ens = { v1?: string[]; v2?: string[]; cleared?: string[]; owners?: Record<string, string>; toV1?: string[] }
+
+/**
+ * ENS on mainnet: names still in ENSv1 are reserved in ENSv2, with a later expiry and no owner. Names cleared after
+ * they expired keep a placeholder expiry in ENSv1. ENSv2 resolves the names in toV1 through the ENSV1Resolver.
+ */
+function ens({ v1 = [], v2 = [], cleared = [], owners = {}, toV1 = [] }: Ens) {
   const v1Ids = new Set(v1.map(id))
   const v2Ids = new Set(v2.map(id))
+  const clearedIds = new Set(cleared.map(id))
+  const toV1Names = new Set(toV1.map((name) => toHex(packetToBytes(name))))
   const ownersV2 = new Map(Object.entries(owners).map(([name, owner]) => [toHex(packetToBytes(name)), owner]))
   return fakeNode({
     chainId: 1,
@@ -58,7 +67,7 @@ function ens({ v1 = [], v2 = [], owners = {} }: { v1?: string[]; v2?: string[]; 
       },
       [REGISTRAR_V1]: {
         abi: parseAbi(["function nameExpires(uint256 id) view returns (uint256)"]),
-        functions: { nameExpires: (tokenId) => (v1Ids.has(tokenId as bigint) ? EXPIRY : 0n) }
+        functions: { nameExpires: (tokenId) => (v1Ids.has(tokenId as bigint) ? EXPIRY : clearedIds.has(tokenId as bigint) ? EXPIRY_CLEARED : 0n) }
       },
       [UNIVERSAL_HELPER]: {
         abi: parseAbi(["function findExactOwner(bytes name) view returns (address)"]),
@@ -78,7 +87,7 @@ function ens({ v1 = [], v2 = [], owners = {} }: { v1?: string[]; v2?: string[]; 
           "function resolveWithGateways(bytes name, bytes data, string[] gateways) view returns (bytes, address)"
         ]),
         functions: {
-          findResolver: () => [RESOLVER, namehash("nick.eth"), 0n],
+          findResolver: (name) => [toV1Names.has(name as `0x${string}`) ? ENS_V1_RESOLVER : RESOLVER, namehash("nick.eth"), 0n],
           resolveWithGateways: () => ["0x", RESOLVER]
         }
       }
@@ -102,9 +111,17 @@ describe("check_ens_availability", () => {
   })
 
   it("reports a name registered in ENSv2 as taken, with its ENSv2 expiry", async () => {
-    state.client = ens({ v2: ["newname"] })
-    const res = await tools.call("check_ens_availability", { name: "newname" })
-    expect(res.json).toMatchObject({ name: "newname.eth", available: false, expiresAt: iso(EXPIRY_V2) })
+    state.client = ens({ v2: ["newname", "0x9885"] })
+    for (const name of ["newname", "0x9885"]) {
+      const res = await tools.call("check_ens_availability", { name })
+      expect(res.json).toMatchObject({ name: `${name}.eth`, available: false, expiresAt: iso(EXPIRY_V2) })
+    }
+  })
+
+  it("reports a name that expired in ENSv1 and was cleared there as available, without the placeholder expiry", async () => {
+    state.client = ens({ cleared: ["oldname"] })
+    const res = await tools.call("check_ens_availability", { name: "oldname" })
+    expect(res.json).toMatchObject({ name: "oldname.eth", available: true, expiresAt: null })
   })
 
   it("reports an RPC failure as an error, never as an available name", async () => {
@@ -133,10 +150,15 @@ describe("get_ens_name_details", () => {
   })
 
   it("reads a name that has not migrated, and names outside .eth, from the ENSv1 registry", async () => {
-    state.client = ens({ v1: ["vitalik"] })
+    state.client = ens({ v1: ["vitalik"], toV1: ["vitalik.eth", "sub.vitalik.eth"] })
     for (const name of ["vitalik.eth", "sub.vitalik.eth", "example.xyz"]) {
       expect(await details(name)).toMatchObject({ isRegistered: true, details: { owner: OWNER_V1, resolver: RESOLVER_V1 } })
     }
+  })
+
+  it("reads a locked subname that has not migrated with its parent from the ENSv1 registry", async () => {
+    state.client = ens({ v2: ["nick"], owners: { "nick.eth": OWNER }, toV1: ["locked.nick.eth"] })
+    expect(await details("locked.nick.eth")).toMatchObject({ isRegistered: true, details: { owner: OWNER_V1, resolver: RESOLVER_V1 } })
   })
 
   it("ignores ENSv1 records left behind under a migrated name", async () => {
