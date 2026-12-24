@@ -309,7 +309,7 @@ export function registerDomainsTools(server: McpServer) {
         }
 
         // A name without an ENSv2 owner is still held by ENSv1 if it is outside .eth, or if ENSv2 passes it
-        // on to ENSv1. That can also be a subname of a migrated name, as locked subnames migrate separately.
+        // on to ENSv1. That can also be a subname of a migrated name, as emancipated subnames migrate separately.
         const [ownerV2, resolverV2] = await Promise.all([
           publicClient.readContract({
             address: UNIVERSAL_HELPER,

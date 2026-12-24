@@ -156,9 +156,9 @@ describe("get_ens_name_details", () => {
     }
   })
 
-  it("reads a locked subname that has not migrated with its parent from the ENSv1 registry", async () => {
-    state.client = ens({ v2: ["nick"], owners: { "nick.eth": OWNER }, toV1: ["locked.nick.eth"] })
-    expect(await details("locked.nick.eth")).toMatchObject({ isRegistered: true, details: { owner: OWNER_V1, resolver: RESOLVER_V1 } })
+  it("reads an emancipated subname that has not migrated with its parent from the ENSv1 registry", async () => {
+    state.client = ens({ v2: ["nick"], owners: { "nick.eth": OWNER }, toV1: ["emancipated.nick.eth"] })
+    expect(await details("emancipated.nick.eth")).toMatchObject({ isRegistered: true, details: { owner: OWNER_V1, resolver: RESOLVER_V1 } })
   })
 
   it("ignores ENSv1 records left behind under a migrated name", async () => {
